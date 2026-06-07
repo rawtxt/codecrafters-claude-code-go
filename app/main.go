@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -71,4 +72,46 @@ func main() {
 	}
 
 	fmt.Print(resp.Choices[0].Message.Content)
+
+	toolCalls := resp.Choices[0].Message.ToolCalls
+	if len(toolCalls) == 0 {
+		fmt.Fprint(os.Stderr, "No tool call\n")
+		return
+	}
+
+	toolCall, ok := toolCalls[0].AsAny().(openai.ChatCompletionMessageFunctionToolCall)
+	if !ok {
+		fmt.Fprint(os.Stderr, "Failed to cast to openai.ChatCompletionMessageFunctionToolCall")
+		return
+	}
+
+	switch toolCall.Function.Name {
+	case "Read":
+		content, err := readFile([]byte(toolCall.Function.Arguments))
+		if err != nil {
+			panic(err.Error())
+		}
+		fmt.Print(content)
+	default:
+		fmt.Fprintf(os.Stderr, "Unknown function: %s", toolCall.Function.Name)
+	}
+}
+
+func readFile(rawJsonArg []byte) (string, error) {
+	type argtype struct {
+		FilePath string `json:"file_path"`
+	}
+
+	var arg argtype
+	err := json.Unmarshal(rawJsonArg, &arg)
+	if err != nil {
+		return "", err
+	}
+
+	content, err := os.ReadFile(arg.FilePath)
+	if err != nil {
+		return "", err
+	}
+
+	return string(content), nil
 }
