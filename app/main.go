@@ -10,8 +10,104 @@ import (
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
 	"github.com/openai/openai-go/v3/packages/param"
-	"github.com/openai/openai-go/v3/shared"
 )
+
+type ParameterDescriptor struct {
+	Name        string
+	Type        string
+	Description string
+	Required    bool
+}
+
+type ToolDescriptor struct {
+	Name        string
+	Description string
+	Parameters  []ParameterDescriptor
+	Execute     func(rawJsonArgs []byte) (string, error)
+}
+
+func (t *ToolDescriptor) ToChatCompletionTool() openai.ChatCompletionToolUnionParam {
+	requiredParams := []string{}
+	paramProps := map[string]any{}
+	for _, param := range t.Parameters {
+		if param.Required {
+			requiredParams = append(requiredParams, param.Name)
+		}
+		paramProps[param.Name] = map[string]string{
+			"type":        param.Type,
+			"description": param.Description,
+		}
+	}
+
+	return openai.ChatCompletionFunctionTool(openai.FunctionDefinitionParam{
+		Name:        t.Name,
+		Description: param.NewOpt(t.Description),
+		Parameters: openai.FunctionParameters{
+			"type":       "object",
+			"required":   requiredParams,
+			"properties": paramProps,
+		},
+	})
+}
+
+var ReadTool = ToolDescriptor{
+	Name:        "Read",
+	Description: "Read and return the contents of a file",
+	Parameters: []ParameterDescriptor{
+		{Name: "file_path", Type: "string", Description: "The path to the file to read", Required: true},
+	},
+	Execute: func(rawJsonArgs []byte) (string, error) {
+		type argtype struct {
+			FilePath string `json:"file_path"`
+		}
+
+		var arg argtype
+		err := json.Unmarshal(rawJsonArgs, &arg)
+		if err != nil {
+			return "", err
+		}
+
+		content, err := os.ReadFile(arg.FilePath)
+		if err != nil {
+			return "", err
+		}
+
+		return string(content), nil
+	},
+}
+
+var WriteTool = ToolDescriptor{
+	Name:        "Write",
+	Description: "Write content to a file",
+	Parameters: []ParameterDescriptor{
+		{Name: "file_path", Type: "string", Description: "The path of the file to write to", Required: true},
+		{Name: "content", Type: "string", Description: "The content to write to the file", Required: true},
+	},
+	Execute: func(rawJsonArgs []byte) (string, error) {
+		type argtype struct {
+			FilePath string `json:"file_path"`
+			Content  string `json:"content"`
+		}
+
+		var args argtype
+		err := json.Unmarshal(rawJsonArgs, &args)
+		if err != nil {
+			return "", err
+		}
+
+		err = os.WriteFile(args.FilePath, []byte(args.Content), 0644)
+		if err != nil {
+			return "", err
+		}
+
+		return "Created the file", nil
+	},
+}
+
+var ToolSet = map[string]ToolDescriptor{
+	ReadTool.Name:  ReadTool,
+	WriteTool.Name: WriteTool,
+}
 
 func main() {
 	var prompt string
@@ -44,21 +140,9 @@ func main() {
 		},
 	}
 
-	tools := []openai.ChatCompletionToolUnionParam{
-		openai.ChatCompletionFunctionTool(shared.FunctionDefinitionParam{
-			Name:        "Read",
-			Description: param.NewOpt("Read and return the contents of a file"),
-			Parameters: shared.FunctionParameters{
-				"type": "object",
-				"properties": map[string]any{
-					"file_path": map[string]string{
-						"type":        "string",
-						"description": "The path to the file to read",
-					},
-				},
-				"required": []string{"file_path"},
-			},
-		}),
+	tools := []openai.ChatCompletionToolUnionParam{}
+	for _, t := range ToolSet {
+		tools = append(tools, t.ToChatCompletionTool())
 	}
 
 	for {
@@ -92,44 +176,35 @@ func main() {
 				continue
 			}
 
-			var result string
-			switch functionCall.Function.Name {
-			case "Read":
-				fileContent, err := readFile([]byte(toolCall.Function.Arguments))
+			toolName := functionCall.Function.Name
+			tool, prs := ToolSet[toolName]
+			if !prs {
+				msg := openai.ChatCompletionMessageParamUnion{OfTool: &openai.ChatCompletionToolMessageParam{
+					ToolCallID: toolCall.ID,
+					Content: openai.ChatCompletionToolMessageParamContentUnion{
+						OfString: param.NewOpt(fmt.Sprintf("Tool %q is not supported", toolName)),
+					},
+				}}
+				messages = append(messages, msg)
+			} else {
+				rawJsonArgs := toolCall.Function.Arguments
+				result, err := tool.Execute([]byte(rawJsonArgs))
+				var replyMsg string
 				if err != nil {
-					result = err.Error()
+					replyMsg = err.Error()
 				} else {
-					result = fileContent
+					replyMsg = result
 				}
+
+				msg := openai.ChatCompletionMessageParamUnion{OfTool: &openai.ChatCompletionToolMessageParam{
+					Content: openai.ChatCompletionToolMessageParamContentUnion{
+						OfString: param.NewOpt(replyMsg),
+					},
+					ToolCallID: toolCall.ID,
+				}}
+				messages = append(messages, msg)
 			}
 
-			msg := openai.ChatCompletionMessageParamUnion{OfTool: &openai.ChatCompletionToolMessageParam{
-				Content: openai.ChatCompletionToolMessageParamContentUnion{
-					OfString: param.NewOpt(result),
-				},
-				ToolCallID: toolCall.ID,
-			}}
-			messages = append(messages, msg)
 		}
 	}
-
-}
-
-func readFile(rawJsonArg []byte) (string, error) {
-	type argtype struct {
-		FilePath string `json:"file_path"`
-	}
-
-	var arg argtype
-	err := json.Unmarshal(rawJsonArg, &arg)
-	if err != nil {
-		return "", err
-	}
-
-	content, err := os.ReadFile(arg.FilePath)
-	if err != nil {
-		return "", err
-	}
-
-	return string(content), nil
 }
