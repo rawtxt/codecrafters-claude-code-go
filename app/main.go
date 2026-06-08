@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
@@ -104,9 +105,37 @@ var WriteTool = ToolDescriptor{
 	},
 }
 
+var BashTool = ToolDescriptor{
+	Name:        "Bash",
+	Description: "Execute a shell command",
+	Parameters: []ParameterDescriptor{
+		{Name: "command", Type: "string", Description: "The command to execute", Required: true},
+	},
+	Execute: func(rawJsonArgs []byte) (string, error) {
+		type argtype struct {
+			Command string `json:"command"`
+		}
+
+		var arg argtype
+		err := json.Unmarshal(rawJsonArgs, &arg)
+		if err != nil {
+			return "", err
+		}
+
+		cmd := exec.Command("bash", "-c", arg.Command)
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			return "", err
+		}
+
+		return string(output), nil
+	},
+}
+
 var ToolSet = map[string]ToolDescriptor{
 	ReadTool.Name:  ReadTool,
 	WriteTool.Name: WriteTool,
+	BashTool.Name:  BashTool,
 }
 
 func main() {
